@@ -382,17 +382,43 @@ def export(path, docs, count, cm, fixed, style, more, raster):
 
 def active_slide(host='自动'):
     import win32com.client
-    choices = [('KWPP.Application','WPS'),('PowerPoint.Application','PowerPoint')]
+    import win32gui
+    from pywintypes import com_error
+
+    choices = [('PowerPoint.Application','PowerPoint'),('KWPP.Application','WPS')]
+    opened_without_slide = []
     for prog,name in choices:
         if host not in ('自动',name):
             continue
         try:
             app = win32com.client.GetActiveObject(prog)
-            presentation = app.ActivePresentation
-            return app,presentation,app.ActiveWindow.View.Slide,name
-        except Exception:
-            continue
-    raise RuntimeError('请在 WPS 演示或 PowerPoint 中打开文稿并切换到目标幻灯片的编辑视图。')
+        except com_error:
+            # PowerPoint can have an open window before it registers in the ROT.
+            if name != 'PowerPoint':
+                continue
+            try:
+                app = win32com.client.Dispatch(prog)
+            except com_error:
+                continue
+        try:
+            window = app.ActiveWindow
+            presentation = window.Presentation
+            try:
+                slide = window.View.Slide
+            except (AttributeError, com_error):
+                slides = window.Selection.SlideRange
+                if slides.Count != 1:
+                    opened_without_slide.append(name)
+                    continue
+                slide = slides.Item(1)
+            return app,presentation,slide,name
+        except (AttributeError, com_error):
+            opened_without_slide.append(name)
+    if opened_without_slide:
+        names = ' / '.join(opened_without_slide)
+        raise RuntimeError(f'已连接 {names}。请在普通编辑视图打开文稿并选中一页幻灯片后再试。')
+    target = 'PowerPoint 或 WPS 演示' if host == '自动' else host
+    raise RuntimeError(f'未连接到 {target}。请先用桌面版打开可编辑的演示文稿。')
 
 def insert(docs, cm, fixed, style, more, raster, host='自动'):
     from pywintypes import com_error
@@ -488,7 +514,3 @@ def insert(docs, cm, fixed, style, more, raster, host='自动'):
     except Exception:
         pass
     return name, int(slide.SlideIndex)
-
-
-
-
