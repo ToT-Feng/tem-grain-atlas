@@ -1,5 +1,9 @@
 
 import csv
+import re
+from collections import Counter
+
+import gemmi
 import json
 import shutil
 from copy import deepcopy
@@ -13,6 +17,25 @@ from openpyxl import load_workbook
 
 def uid():
     return uuid4().hex
+
+
+def map_labels(names):
+    """Recognize EDS element channels while keeping unrecognized file names intact."""
+    parsed = {}
+    for key, name in names.items():
+        stem = Path(name).stem
+        tokens = re.findall(r'(?<![A-Za-z])([A-Za-z]{1,2})(?![A-Za-z])', stem)
+        elements = [token.capitalize() for token in tokens
+                    if gemmi.Element(token.capitalize()).atomic_number and token.upper() not in ('BF', 'DF')]
+        if len(elements) == 1:
+            numbers = re.findall(r'(?<!\d)\d{2,}(?!\d)', stem)
+            parsed[key] = elements[0], numbers[-1] if numbers else ''
+    counts = Counter(element for element, _ in parsed.values())
+    labels = dict(names)
+    for key, (element, number) in parsed.items():
+        labels[key] = f'{element} · {number}' if counts[element] > 1 and number else element
+    repeated = Counter(labels.values())
+    return {key: name if repeated[labels[key]] > 1 else labels[key] for key, name in names.items()}
 
 
 class Project:
@@ -31,12 +54,12 @@ class Project:
     def dirty(self):
         return self.data != self.baseline
 
-    def add_file(self, source):
+    def add_file(self, source, raw=None):
         source = Path(source).resolve(strict=True)
         key = uid()
         self.data['files'][key] = dict(name=source.name, origin=str(source),
                                       location=f'归档/{key}{source.suffix.lower()}')
-        self.staged[key] = source.read_bytes()
+        self.staged[key] = source.read_bytes() if raw is None else raw
         return key
 
     def path(self, key):

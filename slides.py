@@ -514,3 +514,8 @@ def insert(docs, cm, fixed, style, more, raster, host='自动'):
     except Exception:
         pass
     return name, int(slide.SlideIndex)
+
+
+
+
+

@@ -1,5 +1,5 @@
 
-import hashlib
+import colorsys
 import io
 import json
 import math
@@ -9,12 +9,15 @@ import tkinter as tk
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from tkinter import filedialog as fd, messagebox as mb, simpledialog as sd, ttk
+from tkinter import colorchooser, filedialog as fd, messagebox as mb, simpledialog as sd, ttk
 
 import gemmi
-from PIL import ImageTk
+from PIL import Image, ImageDraw, ImageTk
+from zipfile import ZipFile
+from engine import image_from
+from slides import DEFAULT_STYLE, describe, rendered
 
-from atlas_data import Project, composition, quantify, rows, uid
+from atlas_data import Project, composition, quantify, rows, uid, map_labels
 from imaging import image, pixel_size, preview, register
 from saed import Studio
 
@@ -74,11 +77,20 @@ class Atlas:
         self.project = None
         self.view_id = self.grain_id = self.point_id = None
         self.layer = 0
+        self.measurement_id = None
+        self.map_key = None
+        self.ink = {}
+        self.stroke = None
+        self.pen_color = '#ffdf36'
+        self.pen_width = tk.IntVar(value=5)
+        self.eraser_width = tk.IntVar(value=20)
         self.tool = None
         self.pending = []
         self.zoom = 1
         self.pan = [0, 0]
         self.drag = None
+        self.left_press = None
+        self.panning = False
         self.images = {}
         self.windows = set()
         self.origins = {}
@@ -153,7 +165,7 @@ class Atlas:
         for panel, weight in ((left, 1), (center, 6), (right, 2)):
             pane.add(panel, weight=weight)
         ttk.Label(left, text='总览图与放大图').pack(anchor='w')
-        self.views = ttk.Treeview(left, show='tree', height=8, selectmode='browse')
+        self.views = ttk.Treeview(left, show='tree', height=4, selectmode='browse')
         self.views.column('#0', width=170)
         self.views.pack(fill='x', pady=5)
         self.views.bind('<<TreeviewSelect>>', self.choose_view)
@@ -164,6 +176,17 @@ class Atlas:
         self.layer_choices.pack(fill='x', pady=(4, 0))
         self.layer_name = ttk.Label(left, wraplength=210)
         self.layer_name.pack(fill='x', pady=(2, 5))
+        self.bar(left, [('导入面扫', self.add_maps), ('删除面扫', self.remove_map)])
+        ttk.Label(left, text='面扫').pack(anchor='w')
+        mapping = ttk.Frame(left)
+        mapping.pack(fill='x')
+        self.maps = ttk.Treeview(mapping, show='tree', height=5, selectmode='browse')
+        self.maps.column('#0', width=170)
+        scroll = ttk.Scrollbar(mapping, orient='vertical', command=self.maps.yview)
+        self.maps.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        self.maps.pack(side='left', fill='x', expand=True)
+        self.maps.bind('<<TreeviewSelect>>', self.choose_map)
         ttk.Label(left, text='晶粒').pack(anchor='w', pady=(10, 0))
         self.grains = ttk.Treeview(left, show='tree', height=9, selectmode='browse')
         self.grains.column('#0', width=170)
@@ -181,28 +204,43 @@ class Atlas:
         self.mode.bind('<<ComboboxSelected>>', lambda _: self.draw())
         self.bar(center, [('标定比例尺', lambda: self.begin('scale')),
                           ('测距', lambda: self.begin('measure')), ('测量记录', self.measurements),
-                          ('采集点', lambda: self.begin('point')), ('采集区域', lambda: self.begin('area'))])
+                          ('采集点', lambda: self.begin('point')), ('删除测点', self.delete_point)])
+        tools = self.bar(center, [('隐藏标注', self.toggle_annotations),
+                                  ('画笔', lambda: self.begin('pen')),
+                                  ('橡皮擦', lambda: self.begin('eraser')),
+                                  ('全部清除', self.clear_ink), ('画笔颜色', self.choose_pen)])
+        self.visibility = tools.winfo_children()[0]
+        self.pen_toggle = tools.winfo_children()[1]
+        self.pen_button = tools.winfo_children()[-1]
+        self.pen_button.configure(text=f'画笔 {self.pen_color}')
+        for label, variable in [('笔宽', self.pen_width), ('擦宽', self.eraser_width)]:
+            ttk.Label(tools, text=label).pack(side='left', padx=2)
+            ttk.Spinbox(tools, from_=1, to=200, width=4, textvariable=variable).pack(side='left')
         self.canvas = tk.Canvas(center, background='#141c27', highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', lambda _: self.draw())
-        self.canvas.bind('<Button-1>', self.action_event(self.click))
-        self.canvas.bind('<B1-Motion>', self.action_event(self.resize_child_box))
-        self.canvas.bind('<ButtonRelease-1>', self.action_event(self.commit_child_box))
+        self.canvas.bind('<Button-1>', self.action_event(self.press_left))
+        self.canvas.bind('<B1-Motion>', self.action_event(self.drag_tool))
+        self.canvas.bind('<ButtonRelease-1>', self.action_event(self.release_tool))
         self.inset = None
         self.canvas.bind('<Button-3>', lambda e: setattr(self, 'drag', (e.x, e.y)))
         self.canvas.bind('<B3-Motion>', self.move)
+        self.canvas.bind('<ButtonRelease-3>', lambda _: setattr(self, 'drag', None))
         self.canvas.bind('<MouseWheel>', self.wheel)
-        self.root.bind('<Return>', lambda e: self.action(self.finish)() if self.tool in ('outline', 'area') and e.widget == self.canvas else None)
+        self.root.bind('<Return>', lambda e: self.action(self.finish)() if self.tool == 'outline' and e.widget == self.canvas else None)
         self.root.bind('<Escape>', lambda _: self.cancel_tool())
         self.status = ttk.Label(center, wraplength=750)
         self.status.pack(fill='x', pady=4)
         self.detail = ttk.Label(right, justify='left', wraplength=270)
         self.detail.pack(anchor='w')
-        self.bar(right, [('编辑晶粒', self.edit_grain), ('编辑测点', self.edit_point)])
+        self.bar(right, [('编辑晶粒', self.edit_grain), ('编辑测点', self.edit_point),
+                         ('物相配色', self.edit_palette), ('标注颜色', self.edit_color)])
         self.points = ttk.Treeview(right, show='tree', height=5, selectmode='browse')
         self.points.column('#0', width=230)
         self.points.pack(fill='x', pady=5)
         self.points.bind('<<TreeviewSelect>>', self.choose_point)
+        self.points.bind('<Delete>', self.action_event(lambda _: self.delete_point()))
+        self.canvas.bind('<Delete>', self.action_event(self.delete_selected))
         self.bar(right, [('选文件', self.add_attachments), ('按文件夹分组', self.group_import), ('删除附件', self.delete_attachments)])
         self.attachments = ttk.Treeview(right, columns=('kind',), show='tree headings', height=9)
         self.attachments.heading('#0', text='附件')
@@ -220,6 +258,9 @@ class Atlas:
 
     def save(self):
         if self.project:
+            self.remember_view()
+            if self.palette:
+                self.data['phase_colors'] = dict(self.palette)
             self.project.save()
             self.refresh('项目已保存')
             return True
@@ -240,10 +281,16 @@ class Atlas:
 
     def activate(self, project):
         self.project = project
+        self.measurement_id = None
         self.images.clear()
-        self.view_id = next(iter(project.data['views']), None) if project else None
+        self.palette = dict(project.data.get('phase_colors', {})) if project else {}
+        self.ink.clear()
+        self.stroke = None
+        views = project.data['views'] if project else {}
+        last = project.data.get('last_view') if project else None
+        self.view_id = last if last in views else next(iter(views), None)
         self.grain_id = self.point_id = None
-        self.layer, self.zoom, self.pan = 0, 1, [0, 0]
+        self.load_view()
         self.tool, self.pending = None, []
         if project:
             label = str(project.folder.resolve())
@@ -311,6 +358,8 @@ class Atlas:
 
     def frame(self, key):
         if key not in self.images:
+            if len(self.images) >= 6:
+                self.images.pop(next(iter(self.images)))
             self.images[key] = image(self.project.content(key))
         return self.images[key]
 
@@ -340,6 +389,7 @@ class Atlas:
             image(Path(path).read_bytes())
             key = self.project.add_file(path)
             self.view['layers'].append(dict(file=key, transform=IDENTITY[:]))
+            self.map_key = None
             self.layer = len(self.view['layers']) - 1
             self.refresh('可直接叠放，或使用配准调整当前位置')
 
@@ -349,6 +399,8 @@ class Atlas:
     def remove_layer(self):
         if not self.view_id:
             return
+        if self.map_key:
+            return self.remove_map()
         layers = self.view['layers']
         if len(layers) == 1:
             mb.showinfo('删除图层', '每个视场至少保留一张图层。', parent=self.root)
@@ -364,15 +416,35 @@ class Atlas:
 
     def layer_source(self):
         if self.view_id:
-            self.show_attachment(self.view['layers'][self.layer]['file'])
+            self.show_attachment(self.current_layer()['file'])
+
+    def scan_group(self, layer):
+        entry = self.data['files'][layer['file']]
+        match = re.match(r'^(?:(\d+)#\s*)?(\d{2,})(?=[\s_-])', Path(entry['name']).stem)
+        if not match:
+            return None
+        width, height = layer.get('size') or self.frame(layer['file']).size
+        return f'{match[1] or ""}#{match[2]}:{width}x{height}'
+
+    def scan_peers(self, layer):
+        group = self.scan_group(layer)
+        if not group:
+            return []
+        return [other for other in self.view.get('maps', {}).values()
+                if other is not layer and self.scan_group(other) == group]
 
     def align(self):
-        if not self.view_id or self.view['layers'][self.layer]['file'] == self.reference_file():
+        if not self.view_id or self.current_layer()['file'] == self.reference_file():
             return
-        layer = self.view['layers'][self.layer]
+        layer = self.current_layer()
         window = tk.Toplevel(self.root)
         window.title('配准到基准图层')
         project, view_id = self.project, self.view_id
+        peers = self.scan_peers(layer)
+        sync = tk.BooleanVar(window, value=True)
+        if peers:
+            ttk.Checkbutton(window, text=f'同步到同组的其他 {len(peers)} 张面扫图',
+                            variable=sync).grid(row=6, columnspan=2, pady=4)
         matrix = layer['transform'][:]
         a, b, tx, c, d, ty = matrix
         entries = []
@@ -413,11 +485,18 @@ class Atlas:
             show()
         def apply():
             if self.project is project and view_id in self.data['views']:
-                layer['transform'] = parse()
-                self.refresh()
+                transform = parse()
+                layer['transform'] = transform
+                count = 0
+                if sync.get() and (group := self.scan_group(layer)):
+                    for other in peers:
+                        other['transform'] = transform[:]
+                    self.view.setdefault('scan_transforms', {})[group] = transform[:]
+                    count = len(peers)
+                self.refresh(f'已配准当前图层，已同步 {count} 张面扫图。按 Ctrl+S 保存。')
             window.destroy()
         buttons = ttk.Frame(window)
-        buttons.grid(row=6, columnspan=2, pady=5)
+        buttons.grid(row=7, columnspan=2, pady=5)
         self.bar(buttons, [('预览', show), ('自动配准', automatic), ('确认应用', apply)])
         show()
 
@@ -426,42 +505,125 @@ class Atlas:
         if selected and selected[0] != self.view_id:
             self.open_view(selected[0])
 
+    def remember_view(self):
+        if self.view_id:
+            self.data['last_view'] = self.view_id
+            self.view['observation'] = dict(file=self.current_layer()['file'], zoom=self.zoom,
+                                            pan=self.pan[:], visible=self.visible)
+
+    def load_view(self):
+        state = self.view.get('observation', {}) if self.view_id else {}
+        self.zoom = state.get('zoom', 1)
+        self.pan = list(state.get('pan', [0, 0]))
+        self.visible = state.get('visible', True)
+        self.layer, self.map_key = 0, None
+        if self.view_id:
+            key = state.get('file')
+            if key in self.view.get('maps', {}):
+                self.map_key = key
+            else:
+                self.layer = next((i for i, layer in enumerate(self.view['layers'])
+                                   if layer['file'] == key), 0)
+
     def open_view(self, view_id):
         self.close_inset()
+        self.remember_view()
         self.view_id = view_id
-        self.layer, self.zoom, self.pan = 0, 1, [0, 0]
+        self.load_view()
         self.cancel_tool()
         self.refresh()
 
+    def current_layer(self):
+        if self.map_key:
+            return self.view['maps'][self.map_key]
+        return self.view['layers'][self.layer]
+
     def choose_layer(self, index):
         if self.view_id and 0 <= index < len(self.view['layers']):
-            self.layer = index
+            self.layer, self.map_key = index, None
             self.refresh_layers()
             self.draw()
 
     def toggle_layer(self):
         if self.view_id:
-            self.choose_layer((self.layer + 1) % len(self.view['layers']))
+            self.choose_layer(self.layer if self.map_key else (self.layer + 1) % len(self.view['layers']))
+
+    def add_maps(self):
+        if not self.view_id:
+            return
+        paths = fd.askopenfilenames(title='批量导入元素分布图', filetypes=IMAGES, parent=self.root)
+        if not paths:
+            return
+        loaded = []
+        for name in paths:
+            path = Path(name)
+            raw = path.read_bytes()
+            loaded.append((path, raw, image(raw).size))
+        for path, raw, size in loaded:
+            key = self.project.add_file(path, raw)
+            layer = dict(file=key, size=list(size))
+            group = self.scan_group(layer)
+            transform = self.view.get('scan_transforms', {}).get(group)
+            if group and transform is None:
+                candidates = [*self.view['layers'], *self.view.get('maps', {}).values()]
+                transform = next((other['transform'] for other in candidates
+                                  if other['transform'] != IDENTITY and self.scan_group(other) == group), None)
+            layer['transform'] = (transform or IDENTITY)[:]
+            self.view.setdefault('maps', {})[key] = layer
+        self.map_key = key
+        self.refresh(f'已导入 {len(loaded)} 张面扫图。选中图层后可按需配准。')
+
+    def remove_map(self):
+        if not self.map_key:
+            return
+        name = self.data['files'][self.map_key]['name']
+        if mb.askyesno('删除面扫', f'从当前视场移除「{name}」？', parent=self.root):
+            del self.view['maps'][self.map_key]
+            self.map_key = None
+            self.refresh('已移除面扫图层，按 Ctrl+S 保存')
+
+    def choose_map(self, _=None):
+        selection = self.maps.selection()
+        if self.view_id and selection and selection[0] != self.map_key:
+            self.map_key = selection[0]
+            self.refresh_layers()
+            self.draw()
 
     def refresh_layers(self):
         for button in self.layer_choices.winfo_children():
             button.destroy()
+        self.visibility.configure(text='隐藏标注' if self.visible else '显示标注')
         if not self.view_id:
+            self.maps.delete(*self.maps.get_children())
             self.layer_name.configure(text='')
             return
-        layers = self.view['layers']
-        for index, _ in enumerate(layers):
+        for index, _ in enumerate(self.view['layers']):
             button = ttk.Button(self.layer_choices, text=f'图层 {index + 1}', width=8,
                                 command=self.action(lambda i=index: self.choose_layer(i)))
             button.grid(row=index // 2, column=index % 2, sticky='ew', padx=2, pady=1)
-            if self.layer == index:
+            if not self.map_key and self.layer == index:
                 button.state(['disabled'])
-        name = self.data['files'][layers[self.layer]['file']]['name']
-        self.layer_name.configure(text=name)
+        names = {key: self.data['files'][key]['name'] for key in self.view.get('maps', {})}
+        labels = map_labels(names)
+        self.sync_tree(self.maps, {k: (v, {}) for k, v in labels.items()}, self.map_key)
+        if self.map_key:
+            self.maps.see(self.map_key)
+        elif self.maps.selection():
+            self.maps.selection_remove(*self.maps.selection())
+        self.layer_name.configure(text=self.data['files'][self.current_layer()['file']]['name'])
+
+    def toggle_annotations(self):
+        if self.view_id:
+            self.measurement_id = None
+            self.visible = not self.visible
+            self.close_inset()
+            self.visibility.configure(text='隐藏标注' if self.visible else '显示标注')
+            self.draw()
 
     def choose_grain(self, _=None):
         selected = self.grains.selection()
         if selected and selected[0] != self.grain_id:
+            self.measurement_id = None
             self.grain_id, self.point_id = selected[0], None
             self.refresh()
 
@@ -470,6 +632,7 @@ class Atlas:
         if selected:
             point_id = None if selected[0] == 'grain' else selected[0]
             if self.point_id != point_id:
+                self.measurement_id = None
                 self.point_id = point_id
                 self.refresh()
 
@@ -495,6 +658,7 @@ class Atlas:
         self.sync_tree(self.views, views(None), self.view_id)
         self.sync_tree(self.grains, {k: (g['name'], {}) for k, g in self.data['grains'].items()}, self.grain_id)
         self.refresh_layers()
+        self.ensure_palette()
         self.attachments.delete(*self.attachments.get_children())
         items = {}
         details = '请选择或标记一颗晶粒'
@@ -569,12 +733,79 @@ class Atlas:
             return '#9ba5b2', '待标定'
         return self.phase_color(grain['phase'], grain['mode'] == '多相')
 
+    def ensure_palette(self):
+        phases = {g['phase'] for g in self.data['grains'].values()}
+        phases.update(p.get('phase', '') for g in self.data['grains'].values()
+                      for p in g['points'].values())
+        if any(g['mode'] == '多相' for g in self.data['grains'].values()):
+            phases.add('多相')
+        palette = self.palette
+        used = {color.lower() for color in palette.values()}
+        for phase in sorted(phases):
+            if not phase or phase in palette:
+                continue
+            color = next((c for c in COLORS if c not in used), None)
+            index = 0
+            while not color or color in used:
+                rgb = colorsys.hsv_to_rgb(index * .61803398875 % 1, .62 + .1 * (index % 3), .95)
+                color = '#%02x%02x%02x' % tuple(round(v * 255) for v in rgb)
+                index += 1
+            palette[phase] = color
+            used.add(color)
+
     def phase_color(self, phase, multi=False):
-        if multi:
-            return '#ef93df', '多相'
+        label = '多相' if multi else phase or '待定'
+        return self.palette.get(label, '#a8b4c3'), label
+
+    def edit_palette(self):
+        palette = self.palette
+        phase = self.pick('物相配色', [(key, f'{key}    {value}') for key, value in sorted(palette.items())])
         if not phase:
-            return '#a8b4c3', '待定'
-        return COLORS[hashlib.sha256(phase.encode()).digest()[0] % len(COLORS)], phase
+            return
+        color = colorchooser.askcolor(palette[phase], title=phase, parent=self.root)[1]
+        if not color:
+            return
+        used = [key for key, value in palette.items() if key != phase and value.lower() == color.lower()]
+        if used and not mb.askyesno('颜色重复', f'该颜色已用于 {", ".join(used)}。仍要使用吗？', parent=self.root):
+            return
+        palette[phase] = color
+        self.data['phase_colors'] = dict(palette)
+        self.refresh()
+
+    def edit_color(self):
+        if not self.view_id:
+            return
+        options = []
+        for grain in self.data['grains'].values():
+            mark = grain['marks'].get(self.view_id)
+            if mark:
+                options.append((mark, f"晶粒 · {grain['name']}"))
+                for i, extra in enumerate(mark.get('extra', []), 1):
+                    options.append((extra, f"晶粒 · {grain['name']} · 附加标记 {i}"))
+            for point in grain['points'].values():
+                if point['view'] == self.view_id:
+                    options.append((point, f"{grain['name']} · {point['name']}"))
+        for key, child in self.data['views'].items():
+            if child['parent'] == self.view_id:
+                options.append((child, f"放大框 · {child['name']}"))
+        for key, points in self.view['measurements'].items():
+            options.append((key, f'测量线 · {self.distance(points)}'))
+        target = self.pick('选择标注', options)
+        if target is None:
+            return
+        if isinstance(target, str):
+            record = self.view.setdefault('measurement_colors', {})
+            field = target
+        else:
+            record, field = target, 'color'
+        if field in record and mb.askyesno('标注颜色', '恢复默认颜色？选择「否」重新选色。', parent=self.root):
+            del record[field]
+        else:
+            color = colorchooser.askcolor(record.get(field, COLORS[0]), parent=self.root)[1]
+            if not color:
+                return
+            record[field] = color
+        self.refresh()
 
     def draw(self):
         self.canvas.delete('all')
@@ -582,25 +813,30 @@ class Atlas:
             self.canvas.create_text(25, 28, anchor='nw', text='添加总览图开始标记', fill='white')
             return
         self.geometry()
-        layer = self.view['layers'][self.layer]
+        layer = self.current_layer()
         a, b, x, c, d, y = layer['transform']
         origin_x, origin_y = self.offset
         matrix = [a, b, x+origin_x/self.factor, c, d, y+origin_y/self.factor]
         rendered = preview(self.frame(layer['file']), matrix,
                            (max(1,self.canvas.winfo_width()), max(1,self.canvas.winfo_height())), self.factor)
         self.photo = ImageTk.PhotoImage(rendered)
-        self.canvas.create_image(0, 0, image=self.photo, anchor='nw')
+        self.canvas.create_image(0, 0, image=self.photo, anchor='nw', tags='background')
+        self.draw_ink()
+        if not self.visible:
+            return
         legend = {}
         for key, child in self.data['views'].items():
             if child['parent'] == self.view_id:
                 box = self.flatten(child['box'])
-                self.canvas.create_rectangle(*box, outline='#5ad2cb', width=2, dash=(5,3), tags=(f'view:{key}',))
-                self.canvas.create_text(box[0]+6, box[1]+6, anchor='nw', text=child['name'], fill='#5ad2cb', tags=(f'view:{key}',))
+                box_color = child.get('color', '#5ad2cb')
+                self.canvas.create_rectangle(*box, outline=box_color, width=2, dash=(5,3), tags=(f'view:{key}',))
+                self.canvas.create_text(box[0]+6, box[1]+6, anchor='nw', text=child['name'], fill=box_color, tags=(f'view:{key}',))
         for key, grain in self.data['grains'].items():
             mark = grain['marks'].get(self.view_id)
             color, label = self.color(grain)
             if mark:
                 legend[label] = color
+                color = mark.get('color', color)
                 tag = f'grain:{key}'
                 if mark.get('outline'):
                     multi = self.mode.get() == '物相分布' and grain['mode'] == '多相'
@@ -610,23 +846,30 @@ class Atlas:
                 anchor = mark.get('point') or mark['outline'][0]
                 self.dot(anchor, grain['name'], color, tag)
                 for extra in mark.get('extra', []):
+                    extra_color = extra.get('color', color)
                     if extra.get('outline'):
-                        self.canvas.create_polygon(*self.flatten(extra['outline']), fill=color, stipple='gray25',
-                                                   outline=color, width=2, tags=(tag,))
+                        self.canvas.create_polygon(*self.flatten(extra['outline']), fill=extra_color, stipple='gray25',
+                                                   outline=extra_color, width=2, tags=(tag,))
                     if extra.get('point'):
-                        self.dot(extra['point'], grain['name'], color, tag)
+                        self.dot(extra['point'], grain['name'], extra_color, tag)
             for point_id, point in grain['points'].items():
                 if point['view'] != self.view_id:
                     continue
                 point_color = self.phase_color(point.get('phase', ''))[0] if self.mode.get() == '物相分布' else color
+                point_color = point.get('color', point_color)
                 tag = f'point:{key}:{point_id}'
                 if len(point['shape']) > 1:
                     self.canvas.create_polygon(*self.flatten(point['shape']), fill='', outline=point_color, width=2, tags=(tag,))
                 self.dot(point['shape'][0], point['name'], point_color, tag)
-        for points in self.view['measurements'].values():
-            self.canvas.create_line(*self.flatten(points), fill='#ffe98f', width=2)
+        for key, points in self.view['measurements'].items():
+            color = self.view.get('measurement_colors', {}).get(key, '#ffe98f')
+            selected = key == self.measurement_id
+            tag = f'measurement:{key}'
+            self.canvas.create_line(*self.flatten(points), fill=color, width=5 if selected else 2, tags=(tag,))
             x, y = self.screen(points[1])
-            self.canvas.create_text(x+6, y, anchor='w', fill='#ffe98f', text=self.distance(points))
+            font = ('Microsoft YaHei UI', 9, 'bold' if selected else 'normal')
+            self.canvas.create_text(x+6, y, anchor='w', fill=color, text=self.distance(points),
+                                    font=font, tags=(tag,))
         if self.tool == 'child' and len(self.pending) == 2:
             self.canvas.create_rectangle(*self.flatten(self.pending), outline='#5ad2cb',
                                          width=2, dash=(5, 3))
@@ -638,6 +881,50 @@ class Atlas:
         for index, (label, color) in enumerate(sorted(legend.items())):
             self.canvas.create_text(12, 12+index*19, anchor='nw', fill=color, text=f'● {label}')
 
+    def choose_pen(self):
+        chosen = colorchooser.askcolor(self.pen_color, parent=self.root)[1]
+        if chosen:
+            self.pen_color = chosen
+            self.pen_button.configure(text=f'画笔 {chosen}')
+
+    def clear_ink(self):
+        self.ink.pop(self.view_id, None)
+        if self.tool in ('pen', 'eraser'):
+            self.cancel_tool()
+            self.status.configure(text='已清除当前视场笔迹，已退出绘制模式')
+        else:
+            self.draw()
+
+    def paint(self, event):
+        erase = self.tool == 'eraser'
+        width = (self.eraser_width if erase else self.pen_width).get()
+        if not 1 <= width <= 200:
+            raise ValueError('笔宽和擦宽须在 1 到 200 之间')
+        if self.view_id not in self.ink:
+            if erase:
+                return
+            self.ink[self.view_id] = Image.new('RGBA', self.frame(self.reference_file()).size)
+        brush = ImageDraw.Draw(self.ink[self.view_id])
+        point = self.xy(event)
+        color = (0, 0, 0, 0) if erase else self.pen_color
+        pixels = max(1, round(width / self.factor))
+        brush.line([tuple(self.stroke), tuple(point)], fill=color, width=pixels)
+        x, y = point
+        r = (pixels-1)/2
+        brush.ellipse((x-r, y-r, x+r, y+r), fill=color)
+        self.stroke = point
+        self.draw_ink()
+
+    def draw_ink(self):
+        self.canvas.delete('ink')
+        if self.view_id in self.ink:
+            x, y = self.offset
+            matrix = [1, 0, x/self.factor, 0, 1, y/self.factor]
+            self.ink_photo = ImageTk.PhotoImage(preview(self.ink[self.view_id], matrix,
+                                                (self.photo.width(), self.photo.height()), self.factor))
+            self.canvas.create_image(0, 0, image=self.ink_photo, anchor='nw', tags='ink')
+            self.canvas.tag_raise('ink', 'background')
+
     def dot(self, point, label, color, tag):
         x, y = self.screen(point)
         self.canvas.create_oval(x-5,y-5,x+5,y+5, fill=color, outline='#172030', tags=(tag,))
@@ -646,27 +933,66 @@ class Atlas:
     def begin(self, tool):
         if not self.view_id:
             return
-        if tool in ('point', 'area', 'link') and not self.grain_id:
+        if tool == 'pen' and self.tool == 'pen':
+            self.cancel_tool()
+            self.status.configure(text='已退出画笔，笔迹保留在当前视场')
+            return
+        if tool in ('point', 'link') and not self.grain_id:
             raise ValueError('请先选择晶粒')
+        if tool not in ('pen', 'eraser') and not self.visible:
+            self.toggle_annotations()
+        self.stroke = None
+        self.measurement_id = None
         self.tool, self.pending = tool, []
+        self.pen_toggle.configure(text='退出画笔' if tool == 'pen' else '画笔')
         self.canvas.focus_set()
-        instructions = {'child': '按住左键拖出矩形，松开后选择局部放大图，Esc 取消',
-                        'outline': '依次点击轮廓顶点，按 Enter 完成，Esc 取消',
-                        'area': '依次点击轮廓顶点，按 Enter 完成，Esc 取消'}
+        instructions = {'pen': '按住左键绘制，再次点击画笔或按 Esc 退出，笔迹保留',
+                        'eraser': '按住左键擦除临时笔迹，Esc 退出',
+                        'child': '按住左键拖出矩形，松开后选择局部放大图，Esc 取消',
+                        'outline': '依次点击轮廓顶点，按 Enter 完成，Esc 取消'}
         self.close_inset()
         self.status.configure(text=instructions.get(tool, '在图中选点，Esc 取消'))
         self.draw()
 
     def cancel_tool(self):
+        self.measurement_id = None
+        self.left_press = self.drag = None
+        self.panning = False
+        self.stroke = None
         self.tool, self.pending = None, []
         if self.project:
+            self.pen_toggle.configure(text='画笔')
             self.draw()
+
+    def press_left(self, event):
+        if not self.view_id or self.tool:
+            return self.click(event)
+        self.left_press = (event.x, event.y)
+        self.panning = False
 
     def click(self, event):
         if not self.view_id:
             return
+        if self.tool in ('pen', 'eraser'):
+            self.stroke = self.xy(event)
+            self.paint(event)
+            return
         if not self.tool:
+            if not self.visible:
+                return
+            self.canvas.focus_set()
             tags = self.canvas.gettags('current')
+            nearby = self.canvas.find_overlapping(event.x-4, event.y-4, event.x+4, event.y+4)
+            for item in reversed(nearby):
+                for tag in self.canvas.gettags(item):
+                    if tag.startswith('measurement:'):
+                        self.measurement_id = tag.split(':', 1)[1]
+                        self.draw()
+                        self.status.configure(text='已选中测距，按 Delete 删除，Esc 取消选择')
+                        return
+            if self.measurement_id:
+                self.measurement_id = None
+                self.draw()
             for tag in tags:
                 if tag.startswith('view:'):
                     self.show_inset(tag.split(':', 1)[1])
@@ -702,7 +1028,16 @@ class Atlas:
         else:
             self.draw()
 
-    def resize_child_box(self, event):
+    def drag_tool(self, event):
+        if self.left_press is not None and not self.tool:
+            if not self.panning:
+                if math.dist(self.left_press, (event.x, event.y)) < 4:
+                    return
+                self.panning = True
+                self.drag = self.left_press
+            return self.move(event)
+        if self.tool in ('pen', 'eraser') and self.stroke is not None:
+            return self.paint(event)
         if self.tool != 'child' or not self.pending:
             return
         ref = self.frame(self.reference_file())
@@ -710,10 +1045,22 @@ class Atlas:
         self.pending[1] = [max(0, min(ref.width, x)), max(0, min(ref.height, y))]
         self.draw()
 
-    def commit_child_box(self, event):
+    def release_tool(self, event):
+        if self.left_press is not None:
+            self.drag_tool(event)
+            self.left_press = self.drag = None
+            if not self.panning and not self.tool:
+                self.click(event)
+            self.panning = False
+            return
+        if self.tool in ('pen', 'eraser'):
+            if self.stroke is not None and self.xy(event) != self.stroke:
+                self.paint(event)
+            self.stroke = None
+            return
         if self.tool != 'child' or not self.pending:
             return
-        self.resize_child_box(event)
+        self.drag_tool(event)
         (x1, y1), (x2, y2) = self.pending
         if min(abs(x2-x1), abs(y2-y1)) * self.factor < 8:
             self.pending = []
@@ -758,7 +1105,7 @@ class Atlas:
 
     def finish(self):
         points, tool = self.pending[:], self.tool
-        if tool in ('outline', 'area') and len(points) < 3:
+        if tool == 'outline' and len(points) < 3:
             raise ValueError('请至少标出三个顶点')
         self.cancel_tool()
         if tool in ('grain', 'link', 'outline'):
@@ -767,7 +1114,7 @@ class Atlas:
             mark = self.grain['marks'].setdefault(self.view_id, {})
             mark['outline' if tool == 'outline' else 'point'] = points if tool == 'outline' else points[0]
             self.point_id = None
-        elif tool in ('point', 'area'):
+        elif tool == 'point':
             self.point_id = uid()
             taken = {p['name'] for p in self.grain['points'].values()}
             i = 1
@@ -803,9 +1150,22 @@ class Atlas:
             return
         entries = self.view['measurements']
         key = self.pick('测量记录', [(k, f'{i}. {self.distance(p)}') for i,(k,p) in enumerate(entries.items(),1)])
-        if key and mb.askyesno('测量记录', '删除选中的测量线？', parent=self.root):
-            del entries[key]
-            self.refresh()
+        if key:
+            self.delete_measurement(key)
+
+    def delete_selected(self, _):
+        if self.measurement_id:
+            self.delete_measurement(self.measurement_id)
+        elif self.point_id:
+            self.delete_point()
+
+    def delete_measurement(self, key):
+        points = self.view['measurements'].get(key)
+        if points and mb.askyesno('删除测距', f'删除这条 {self.distance(points)} 的测量线？', parent=self.root):
+            del self.view['measurements'][key]
+            self.view.get('measurement_colors', {}).pop(key, None)
+            self.measurement_id = None
+            self.refresh('测距已删除，按 Ctrl+S 保存')
 
     def delete_grain(self):
         if not self.grain_id:
@@ -822,7 +1182,26 @@ class Atlas:
         self.cancel_tool()
         self.refresh('晶粒已删除，按 Ctrl+S 保存')
 
+    def delete_point(self):
+        if not self.grain_id or not self.point_id:
+            self.status.configure(text='请先在图上或右侧列表中选中测点')
+            return
+        point = self.owner
+        message = f"删除晶粒 {self.grain['name']} 的测点 {point['name']}？"
+        if point['attachments'] or point['saed'] or point.get('eds'):
+            message += '\n将同时移除该测点的附件关联、标定和定量记录。原始文件及项目归档文件会保留。'
+        if not mb.askyesno('删除测点', message, parent=self.root):
+            return
+        del self.grain['points'][self.point_id]
+        self.point_id = None
+        self.cancel_tool()
+        self.refresh('测点已删除，按 Ctrl+S 保存')
+
     def remove_mark(self):
+        if self.measurement_id:
+            return self.delete_measurement(self.measurement_id)
+        if self.point_id:
+            return self.delete_point()
         if self.view_id and self.grain_id and self.view_id in self.grain['marks']:
             if mb.askyesno('删除图上标记', '移除当前图上的点和轮廓？晶粒记录和数据会保留。', parent=self.root):
                 del self.grain['marks'][self.view_id]
@@ -1129,16 +1508,62 @@ class Atlas:
         self.bar(window, [('复制原始路径', copy_path), ('打开原始文件', open_source)])
         raw = self.project.content(key)
         if Path(entry['name']).suffix.lower() in ('.png','.jpg','.jpeg','.tif','.tiff'):
-            frame = image(raw)
-            frame.thumbnail((950,650))
-            window.photo = ImageTk.PhotoImage(frame)
-            ttk.Label(window, image=window.photo).pack()
+            saved = self.owner['saed'].get(key) if self.grain_id else None
+            if saved and self.owner['attachments'].get(key) == '衍射':
+                destination = (self.project, self.grain_id, self.point_id, key)
+                self.attachment_preview(window, raw, saved, destination)
+            else:
+                frame = image(raw)
+                frame.thumbnail((950,650))
+                window.photo = ImageTk.PhotoImage(frame)
+                ttk.Label(window, image=window.photo).pack()
         elif entry['name'].lower().endswith(('.csv','.xlsx')):
             text = tk.Text(window, width=95, height=24)
             text.pack(fill='both', expand=True)
             table = rows(entry['name'], raw)
             text.insert('1.0', '\n'.join('\t'.join(str(value or '') for value in line) for line in table[:200]))
             text.configure(state='disabled')
+
+    def attachment_preview(self, window, raw, saved, destination):
+        with ZipFile(io.BytesIO(self.project.content(saved['archive']))) as archive:
+            data = json.loads(archive.read('project.json'))
+            index = saved.get('active', 0)
+            item = data['items'][index]
+            source = image_from(archive.read(f'images/{index}'))
+        groups = item.get('groups', [])
+        if not groups:
+            source.thumbnail((950, 650))
+            window.photo = ImageTk.PhotoImage(source)
+            ttk.Label(window, image=window.photo).pack()
+            return
+        options = data.get('opts', {})
+        style = dict(DEFAULT_STYLE, **data.get('style', {}))
+        controls = ttk.Frame(window)
+        controls.pack(fill='x', padx=8, pady=4)
+        choice = ttk.Combobox(controls, state='readonly', width=12,
+                              values=[f'第 {i+1} 套' for i in range(len(groups))])
+        choice.current(min(saved.get('group', 0), len(groups)-1))
+        choice.pack(side='left')
+        toggle = ttk.Button(controls)
+        toggle.pack(side='left', padx=4)
+        ttk.Button(controls, text='进入标定',
+                   command=self.action(lambda: self.studio(destination))).pack(side='left')
+        panel = ttk.Label(window)
+        panel.pack()
+        def show(original=False):
+            if original:
+                frame = image(raw)
+                frame.thumbnail((950,650))
+            else:
+                record = dict(item, groups=[groups[choice.current()]], four_index=options.get('four_index'))
+                geometry = describe(source, record, style, options.get('more', False))
+                frame = rendered(source, geometry, min(950/source.width, 650/source.height, 1))
+            panel.photo = ImageTk.PhotoImage(frame)
+            panel.configure(image=panel.photo)
+            toggle.configure(text='查看标注' if original else '查看原图',
+                             command=self.action(lambda: show(not original)))
+        choice.bind('<<ComboboxSelected>>', self.action_event(lambda _: show()))
+        show()
 
     def eds(self):
         if not self.grain_id:
@@ -1311,6 +1736,10 @@ class Atlas:
                 studio.add(project.data['files'][key]['name'],project.content(key))
                 studio.refresh()
                 studio.focus(0)
+            if saved and studio.item() and studio.item()['groups']:
+                studio.group = min(saved.get('group', 0), len(studio.item()['groups']) - 1)
+                studio.export_view.set(True)
+                studio.show()
             studio.status.set('可识别标尺、重选端点或输入像素。标定后点「归入晶粒图谱」。')
         return studio
 
@@ -1357,7 +1786,7 @@ class Atlas:
         archive = self.archive_bytes(project,Path(item['name']).stem+'.saed',payload,'')
         phases = [group['candidates'][group['selected']]['phase'] for group in item['groups'] if group['candidates']]
         phase = phases[0] if len(set(phases))==1 else ''
-        owner['saed'][key] = dict(archive=archive, status=item['status'], phases=phases, active=studio.active)
+        owner['saed'][key] = dict(archive=archive, status=item['status'], phases=phases, active=studio.active, group=studio.group)
         if phase and item['status'] == '已确认' and not owner['phase']:
             owner['phase'] = phase
         self.grain_id,self.point_id = grain_id,point_id
